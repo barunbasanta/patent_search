@@ -1,9 +1,6 @@
 """Edit these lists when the reporting-year affiliation policy changes."""
-YEAR_AFFILIATIONS = {
-    2024: ("Massachusetts Institute of Technology", "Koch Institute for Integrative Cancer Research"),
-    2025: ("Massachusetts Institute of Technology", "Koch Institute for Integrative Cancer Research"),
-    2026: ("Massachusetts Institute of Technology", "Koch Institute for Integrative Cancer Research"),
-}
+DEFAULT_AFFILIATIONS = ('Massachusetts Institute of Technology', 'Koch Institute for Integrative Cancer Research')
+YEAR_AFFILIATIONS = {year: DEFAULT_AFFILIATIONS for year in range(2015, 2036)}
 
 # These known namesakes need article-specific evidence before a short name counts.
 COMMON_NAMES = {
