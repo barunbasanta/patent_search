@@ -12,7 +12,10 @@ st.write("Upload a faculty roster and download the search results in two Excel f
 
 with st.form("search"):
     uploaded = st.file_uploader("Faculty roster", type=["xlsx"], help="Use Name and Program columns. An optional Aliases column accepts semicolon-separated names.")
-    year = st.selectbox("Publication or grant year", sorted(YEAR_AFFILIATIONS, reverse=True))
+    years = sorted(YEAR_AFFILIATIONS, reverse=True)
+    current_year = datetime.now(ZoneInfo("America/New_York")).year
+    default_year = min(max(current_year, years[-1]), years[0])
+    year = st.selectbox("Publication or grant year", years, index=years.index(default_year))
     cutoff = st.date_input("Optional cutoff date", value=None,
                            help="Leave blank to use December 31 or today, whichever comes first.")
     submitted = st.form_submit_button("Search patents", type="primary")
