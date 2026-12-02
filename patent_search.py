@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html import unescape
 from io import BytesIO
+from threading import Event
 import re
 import unicodedata
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 from bs4 import BeautifulSoup
 from openpyxl import Workbook, load_workbook
@@ -17,6 +19,7 @@ import requests
 from config import ALIASES, COMMON_NAMES, YEAR_AFFILIATIONS
 
 GOOGLE = "https://patents.google.com"
+JUSTIA = "https://patents.justia.com"
 ID_PATTERN = re.compile(r"[A-Z]{2}[0-9][A-Z0-9]{4,}")
 HEADERS = ("KI Faculty", "Year Published or Granted", "Patent ID", "Title of Patent",
            "Assignee", "Other KI Faculty", "Program 1", "Program 2", "Program 3")
@@ -35,7 +38,7 @@ class Faculty:
 @dataclass
 class Patent:
     id: str
-    day: date | None
+    day: date
     title: str
     assignees: str = ""
     inventors: tuple[str, ...] = ()
@@ -43,7 +46,6 @@ class Patent:
     hints: dict[str, set[str]] = field(default_factory=dict)
     related: set[str] = field(default_factory=set)
     document_verified: bool = False
-    sources: set[str] = field(default_factory=lambda: {"Google Patents website"})
 
 
 def tokens(name):
@@ -91,11 +93,11 @@ class SourceLimited(ValueError):
 
 
 def get(url, **kwargs):
-    response = requests.get(url, timeout=(8, 18), allow_redirects=False, headers={"User-Agent": "KI Faculty Patent Search/1.0"}, **kwargs)
-    if response.is_redirect or response.status_code in (403, 429, 503):
+    response = requests.get(url, timeout=(8, 18), headers={"User-Agent": "KI Faculty Patent Search/1.0"}, **kwargs)
+    if response.status_code in (429, 503):
         raise SourceLimited(f"HTTP {response.status_code}. Automated requests to this source were paused for this run.")
     response.raise_for_status()
-    if any(message in response.text.lower() for message in ("our systems have detected unusual traffic", "your computer or network may be sending automated queries")):
+    if "our systems have detected unusual traffic" in response.text.lower():
         raise SourceLimited("This source limited automated access.")
     return response
 
@@ -113,7 +115,7 @@ def google_search(name, start, end, options=()):
                 p = hit.get("patent", {})
                 pid = p.get("publication_number", "")
                 published = p.get("publication_date", "")
-                if ID_PATTERN.fullmatch(pid) and not re.fullmatch(r"US\d+", pid) and start.isoformat() <= published <= end.isoformat():
+                if ID_PATTERN.fullmatch(pid) and start.isoformat() <= published <= end.isoformat():
                     records.append(Patent(pid, date.fromisoformat(published), clean(p.get("title")),
                                           clean(p.get("assignee")), (clean(p.get("inventor")),),
                                           f"{GOOGLE}/patent/{pid}/en"))
@@ -122,31 +124,86 @@ def google_search(name, start, end, options=()):
             return records
 
 
+def justia_search(name, start, end):
+    normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+    url = f"{JUSTIA}/inventor/{slug}"
+    seen = set()
+    records = []
+    while url and url not in seen:
+        seen.add(url)
+        try:
+            page = BeautifulSoup(get(url).text, "html.parser")
+        except requests.HTTPError as e:
+            if e.response.status_code == 404 and len(seen) == 1:
+                return records
+            raise
+        dates = []
+        for row in page.select("#search-results > ul > li"):
+            def field_text(selector):
+                node = row.select_one(selector)
+                if not node:
+                    return ""
+                label = node.find("strong")
+                if label:
+                    label.extract()
+                return node.get_text(" ", strip=True)
+            try:
+                day = datetime.strptime(field_text(".date-issued"), "%B %d, %Y").date()
+            except ValueError:
+                continue
+            dates.append(day)
+            if not start <= day <= end:
+                continue
+            number = re.sub(r"\D", "", field_text(".number"))
+            kind = field_text(".type")
+            link = row.select_one(".head a")
+            if not number or kind not in {"Application", "Grant"} or not link:
+                continue
+            # A grant needs document-level confirmation to distinguish B1 from B2.
+            pid = f"US{number}A1" if kind == "Application" else f"US{number}"
+            inventors = tuple(v.strip() for v in field_text(".inventors").split(", ") if v.strip())
+            records.append(Patent(pid, day, link.get_text(" ", strip=True),
+                                  field_text(".assignees") or field_text(".applicants"),
+                                  inventors, urljoin(JUSTIA, link["href"])))
+        next_link = page.select_one("link[rel=next]")
+        url = urljoin(url, next_link["href"]) if next_link and not (dates and max(dates) < start) else ""
+    return records
+
+
 def google_detail(pid, start, end):
-    choice = pid
-    url = f"{GOOGLE}/patent/{choice}/en"
-    soup = BeautifulSoup(get(url).text, "html.parser")
-    def meta(selector):
-        return tuple(tag["content"].strip() for tag in soup.select(selector) if tag.get("content"))
-    number, = meta('meta[name="citation_patent_publication_number"]')
-    number = re.sub(r"[^A-Z0-9]", "", number.upper())
-    if number != choice:
-        raise ValueError(f"Source returned {number} for {choice}.")
-    day, = meta('meta[name="DC.date"]:not([scheme])')
-    title, = meta('meta[name="DC.title"]')
-    related = set()
-    for row in soup.select('tr[itemprop="pubs"]'):
-        p = row.select_one('[itemprop="publicationNumber"]')
-        d = row.select_one('[itemprop="publicationDate"]')
-        if p and d and start.isoformat() <= d.get_text(strip=True) <= end.isoformat():
-            related.add(p.get_text(strip=True))
-    for link in soup.select('tr[itemprop="countryStatus"] a, dd[itemprop="countryStatus"] a'):
-        found = re.search(r"/patent/([A-Z0-9]+)", link.get("href", ""))
-        if found:
-            related.add(found.group(1))
-    return Patent(number, date.fromisoformat(day), clean(title),
-                  ", ".join(meta('meta[scheme="assignee"]')), meta('meta[scheme="inventor"]'),
-                  url, related=related, document_verified=True)
+    last = None
+    choices = (pid + "B2", pid + "B1") if re.fullmatch(r"US\d+", pid) else (pid,)
+    for choice in choices:
+        try:
+            url = f"{GOOGLE}/patent/{choice}/en"
+            soup = BeautifulSoup(get(url).text, "html.parser")
+            def meta(selector):
+                return tuple(tag["content"].strip() for tag in soup.select(selector) if tag.get("content"))
+            number, = meta('meta[name="citation_patent_publication_number"]')
+            number = re.sub(r"[^A-Z0-9]", "", number.upper())
+            if number != choice:
+                raise ValueError(f"Source returned {number} for {choice}.")
+            day, = meta('meta[name="DC.date"]:not([scheme])')
+            title, = meta('meta[name="DC.title"]')
+            related = set()
+            for row in soup.select('tr[itemprop="pubs"]'):
+                p = row.select_one('[itemprop="publicationNumber"]')
+                d = row.select_one('[itemprop="publicationDate"]')
+                if p and d and start.isoformat() <= d.get_text(strip=True) <= end.isoformat():
+                    related.add(p.get_text(strip=True))
+            for link in soup.select('tr[itemprop="countryStatus"] a, dd[itemprop="countryStatus"] a'):
+                found = re.search(r"/patent/([A-Z0-9]+)", link.get("href", ""))
+                if found:
+                    related.add(found.group(1))
+            return Patent(number, date.fromisoformat(day), clean(title),
+                          ", ".join(meta('meta[scheme="assignee"]')), meta('meta[scheme="inventor"]'),
+                          url, related=related, document_verified=True)
+        except SourceLimited:
+            raise
+        except (ValueError, requests.RequestException) as exc:
+            last = exc
+    raise ValueError(str(last))
 
 
 def merge(index, patent, faculty=""):
@@ -155,12 +212,9 @@ def merge(index, patent, faculty=""):
         for name, variants in old.hints.items():
             patent.hints.setdefault(name, set()).update(variants)
         patent.related.update(old.related)
-        patent.sources.update(old.sources)
-        if (old.document_verified and not patent.document_verified
-                or not patent.document_verified and len(old.inventors) > len(patent.inventors)):
+        if old.document_verified or (not patent.document_verified and len(old.inventors) > len(patent.inventors)):
             old.hints.update(patent.hints)
             old.related.update(patent.related)
-            old.sources.update(patent.sources)
             old.assignees = old.assignees or patent.assignees
             if faculty:
                 old.hints.setdefault(faculty, set()).update(patent.inventors)
@@ -208,61 +262,67 @@ def identify(patent, faculty, affiliations):
     return accepted, sorted(review - {f.name for f in accepted})
 
 
-def run_search(roster, year, end, progress, *, dataset_search=None):
+def run_search(roster, year, end, progress):
     start = date(year, 1, 1)
     affiliations = YEAR_AFFILIATIONS.get(year, ())
     index, issues = {}, []
-    queries = []
+    jobs = []
     for person in roster:
         for name in person.search_names():
-            queries.append((person, name, (("dups", "language"),)))
+            jobs.append((person, name, "Google Patents", lambda n=name: google_search(n, start, end, (("dups", "language"),))))
+            jobs.append((person, name, "Justia", lambda n=name: justia_search(n, start, end)))
         for options in ((("country", "US"), ("status", "GRANT")),
-                        (("country", "US"), ("status", "APPLICATION")),
-                        (("country", "WO"),), (("country", "EP"),)):
-            queries.append((person, person.name, options))
-
-    if dataset_search is not None:
-        progress(0, "Querying Google Patents Public Datasets in BigQuery")
+                        (("country", "US"), ("status", "APPLICATION")), (("country", "WO"),), (("country", "EP"),)):
+            jobs.append((person, person.name, "Google Patents", lambda n=person.name, o=options: google_search(n, start, end, o)))
+    source_limits = {"Google Patents": Event(), "Justia": Event()}
+    def execute(source, call):
+        key = "Google Patents" if source == "Patent record" else source
+        blocked = source_limits[key]
+        if blocked.is_set():
+            raise SourceLimited("Skipped after the source limited automated access.")
         try:
-            for patent in dataset_search(roster, start, end):
-                merge(index, patent)
-        except Exception as exc:
-            issues.append(("BigQuery", "Roster query", str(exc)[:350]))
-
-    blocked = False
-    def run_jobs(jobs, offset, scale, phase):
-        nonlocal blocked
-        for done, (query, call) in enumerate(jobs, 1):
-            if blocked:
-                break
-            progress(offset + scale * (done - 1) / len(jobs),
-                     f"{phase} · {done}/{len(jobs)} · {query}")
-            try:
-                call()
-            except SourceLimited as exc:
-                issues.append(("Google Patents", query,
-                               f"{exc} Stopped during {phase.lower()} at {done}/{len(jobs)}."))
-                blocked = True
-            except (ValueError, KeyError, TypeError, requests.RequestException) as exc:
-                issues.append(("Google Patents", query, str(exc)[:350]))
-
-    def add_query(person, name, options):
-        for patent in google_search(name, start, end, options):
-            merge(index, patent, person.name)
-
-    def add_detail(pid):
-        patent = google_detail(pid, start, end)
+            return call()
+        except SourceLimited:
+            blocked.set()
+            raise
+    def gather(jobs, offset, scale, callback):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {pool.submit(execute, source, call): (who, query, source) for who, query, source, call in jobs}
+            for done, future in enumerate(as_completed(futures), 1):
+                who, query, source = futures[future]
+                try:
+                    callback(who, future.result())
+                except (ValueError, KeyError, TypeError, requests.RequestException) as exc:
+                    issues.append((source, query, str(exc)[:350]))
+                progress(offset + scale * done / max(len(jobs), 1), f"{source} · {done}/{len(jobs)} · {query}")
+    def add_results(person, records):
+        for patent in records:
+            merge(index, patent, person.name if person else "")
+    gather(jobs, 0, .63, add_results)
+    for patent in list(index.values()):
+        if re.fullmatch(r"US\d+", patent.id):
+            for suffix in ("B1", "B2"):
+                existing = index.get(patent.id + suffix)
+                if existing:
+                    merge(index, Patent(existing.id, patent.day, patent.title, patent.assignees,
+                                        patent.inventors, patent.url, hints=patent.hints))
+    original = sorted(i for i in index if not re.fullmatch(r"US\d+", i)
+                      or not any(i + suffix in index for suffix in ("B1", "B2")))
+    def detail_jobs(ids):
+        return [(None, pid, "Patent record", lambda p=pid: google_detail(p, start, end)) for pid in ids]
+    def add_detail(_, patent):
         if start <= patent.day <= end:
             merge(index, patent)
-
-    run_jobs([(name, lambda f=person, n=name, o=options: add_query(f, n, o))
-              for person, name, options in queries], 0, .62, "Inventor search")
-    run_jobs([(pid, lambda p=pid: add_detail(p)) for pid in sorted(i for i,p in index.items() if "Google Patents website" in p.sources)], .62, .25, "Patent records")
-    related = {pid for patent in index.values() for pid in patent.related
-               if ID_PATTERN.fullmatch(pid) and not re.fullmatch(r"US\d+", pid)} - set(index)
-    run_jobs([(pid, lambda p=pid: add_detail(p)) for pid in sorted(related)], .87, .1, "Related publications")
+    gather(detail_jobs(original), .63, .24, add_detail)
+    related = {p for patent in index.values() for p in patent.related if ID_PATTERN.fullmatch(p)} - set(index)
+    gather(detail_jobs(sorted(related)), .87, .1, add_detail)
+    # Justia grant numbers without a verified kind code are held for manual review.
     matches, review = [], []
     for patent in sorted(index.values(), key=lambda p: (p.day, p.id)):
+        if re.fullmatch(r"US\d+", patent.id):
+            if not any(patent.id + suffix in index for suffix in ("B1", "B2")):
+                review.append((patent.id, patent.title, "U.S. grant kind code could not be confirmed", patent.url))
+            continue
         people, uncertain = identify(patent, roster, affiliations)
         if not patent.document_verified and not people and not uncertain and patent.hints:
             review.append((patent.id, patent.title, "Search hit without a confirmed roster inventor", patent.url))
@@ -272,11 +332,11 @@ def run_search(roster, year, end, progress, *, dataset_search=None):
             matches.append((patent, people))
             if not patent.document_verified and len(people) > 1:
                 review.append((patent.id, patent.title, "Check inventor order against the full document", patent.url))
-    progress(1, "Search incomplete" if issues else "Search complete")
+    progress(1, "Search complete")
     return matches, review, issues
 
 
-def excel_outputs(matches, roster, year, end, review, issues, *, saved=False):
+def excel_outputs(matches, roster, year, end, review, issues):
     def safe(value):
         if isinstance(value, str):
             value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
@@ -306,17 +366,16 @@ def excel_outputs(matches, roster, year, end, review, issues, *, saved=False):
     detail = Workbook()
     records = detail.active
     records.title = f"{year} Patents"
-    origin = "Saved search results" if saved else "Live search results"
-    records.append([f"{year} KI faculty patents through {end.isoformat()} ({origin})"])
+    records.append([f"{year} KI faculty patents through {end.isoformat()}"])
     records.append(["KI Faculty", "Program", "Patent ID", "Published or Granted", "Title of Patent", "Assignee", "Source"])
     counts = defaultdict(int)
     detail_rows = sorted(((f, p) for p, people in matches for f in people),
-                         key=lambda item: (item[0].name.casefold(), item[1].day or date(year, 1, 1), item[1].id))
+                         key=lambda item: (item[0].name.casefold(), item[1].day, item[1].id))
     for person, patent in detail_rows:
         counts[person.name] += 1
-        append(records, [person.name, person.program, patent.id, patent.day or year, patent.title, patent.assignees, "Patent record"])
-        records.cell(records.max_row, 4).number_format = "yyyy-mm-dd" if patent.day else "0"
-        if patent.url.startswith(GOOGLE + "/"):
+        append(records, [person.name, person.program, patent.id, patent.day, patent.title, patent.assignees, "Patent record"])
+        records.cell(records.max_row, 4).number_format = "yyyy-mm-dd"
+        if patent.url.startswith((GOOGLE + "/", JUSTIA + "/")):
             cell = records.cell(records.max_row, 7)
             cell.hyperlink = patent.url
             cell.style = "Hyperlink"
@@ -324,16 +383,14 @@ def excel_outputs(matches, roster, year, end, review, issues, *, saved=False):
     coverage = detail.create_sheet("Faculty Search")
     coverage.append(["KI Faculty", "Program", f"{year} Records Found", "Search Result"])
     for f in sorted(roster, key=lambda f: f.name.casefold()):
-        found = "Saved records found" if saved else "Records found"
-        empty = "No match in saved results" if saved else "No records confirmed in completed queries"
-        append(coverage, [f.name, f.program, counts[f.name], found if counts[f.name] else empty])
+        append(coverage, [f.name, f.program, counts[f.name], "Records found" if counts[f.name] else "No records confirmed in completed queries"])
     format_sheet(coverage, 1, (27, 12, 24, 60))
     evidence = detail.create_sheet("Affiliation Evidence")
     evidence.append(["Patent ID", "KI Faculty", "Configured institution in assignee", "Inventor evidence"])
     for patent, people in matches:
         institutions = ", ".join(affiliation_matches(patent.assignees, YEAR_AFFILIATIONS[year]))
         for f in people:
-            basis = "Previous search workbook" if saved else ", ".join(sorted(patent.sources))
+            basis = "Patent record" if patent.document_verified else "Source listing"
             append(evidence, [patent.id, f.name, institutions or None, basis])
     format_sheet(evidence, 1, (22, 27, 60, 27))
     if review:
@@ -349,14 +406,13 @@ def excel_outputs(matches, roster, year, end, review, issues, *, saved=False):
             append(sheet, row)
         format_sheet(sheet, 1, (21, 30, 105))
     formatted = Workbook()
-    formatted.properties.description = f"{origin} through {end.isoformat()}"
     result = formatted.active
     result.title = "Patents By Faculty"
     result.append(HEADERS)
     for patent, people in sorted(matches, key=lambda item: (label(item[1][0].name).casefold(), item[0].id)):
         programs = {f.program for f in people}
         assignee = re.sub(r"\bMassachusetts Inst(?:itute)?(?: of)? Tech(?:nology)?\b", "MIT", patent.assignees, flags=re.I)
-        append(result, [label(people[0].name), patent.day.year if patent.day else year, patent.id, patent.title, assignee,
+        append(result, [label(people[0].name), patent.day.year, patent.id, patent.title, assignee,
                         ", ".join(label(f.name) for f in people[1:]) or None,
                         *[1 if p in programs else None for p in (1, 2, 3)]])
         result.cell(result.max_row, 6).font = Font(name="Arial", bold=True)

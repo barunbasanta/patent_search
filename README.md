@@ -1,24 +1,31 @@
 # KI Faculty Patent Search
 
-Each run searches the Google Patents website and, when configured, issues a fresh SQL query against Google Patents Public Datasets. Website blocks and BigQuery failures are logged independently. Results are merged by full publication ID with country and kind code. The ZIP contains no patent snapshots.
+Streamlit app for finding KI faculty patent records and exporting two Excel workbooks.
 
-## Deploy
+## Run locally
 
-Unzip and commit the files to GitHub. Keep app.py as the Streamlit entry point. To enable BigQuery, enable the BigQuery API in a Google Cloud project and use a service account that can create query jobs in that project (BigQuery Job User). In Streamlit Secrets configure:
+Use Python 3.11 or 3.12.
 
-```toml
-[google_patents_bigquery]
-project = "your-query-project"
-maximum_bytes_billed = 32212254720
-
-[google_patents_bigquery.service_account]
-# Copy the fields of your service-account JSON here as TOML keys.
-# Include type, project_id, private_key_id, private_key, client_email,
-# client_id, auth_uri, token_uri, and certificate URLs.
+```sh
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
 ```
 
-Keep credentials out of GitHub. BigQuery can charge the query project. The default cap is 30 GiB per run. If the scan exceeds the configured cap, BigQuery rejects the query rather than billing beyond it. Check the query estimate before increasing the cap. Dataset publication coverage may lag the website. Use of BigQuery without credentials is disabled and noted in the source log.
+For Streamlit Community Cloud, commit these files to a GitHub repository, connect the repository, and select `app.py` as the entry point.
 
-Upload the faculty roster, choose a year from 2000–2050 and optionally set a cutoff. Both Excel formats match the previous app. The detailed workbook identifies source coverage per patent and provides an error log if a source fails.
+## Input and outputs
 
-Google Patents Public Data by IFI CLAIMS Patent Services and Google, licensed CC BY 4.0. https://github.com/google/patents-public-data
+Upload an Excel workbook with `Name` and `Program` in the first row. Use program values 1, 2, or 3. The optional `Aliases` column accepts semicolon-separated inventor names. Select the reporting year and submit. The default cutoff is December 31 or today's date in Eastern Time, whichever comes first. Use the optional cutoff to reproduce a prior year-to-date search.
+
+- `KI_Faculty_Patents_YEAR.xlsx` has one row per faculty–patent pair, source links, a row for each searched faculty member, affiliation evidence, and review or source-issue tabs when applicable.
+- `KI_Faculty_Patents_YEAR_Formatted.xlsx` follows the nine-column reporting layout with one row per full document ID. The first confirmed KI inventor is listed as primary. Other KI inventors are listed in order, and each represented program is flagged with a 1.
+
+Edit `YEAR_AFFILIATIONS` and `ALIASES` in `config.py` to update the source-controlled rules. The affiliation sheet reports whether a configured institution appears as an assignee. This is patent-level corroboration. Affiliation and documented name variants help resolve identity. Short common names with insufficient corroboration are held for review. The app treats the uploaded roster as the faculty membership list for the selected year. It does not independently verify each faculty member's appointment dates.
+
+## Coverage and 2026 check
+
+Automatic retrieval uses Google Patents and Justia. Separate Google searches cover U.S. grants, U.S. applications, PCT, and EP records. An additional query covers all indexed jurisdictions. The app checks related publications where the document page provides them. USPTO, PATENTSCOPE, and Espacenet are manual cross-check links. Google Patents and Justia may throttle or block requests, especially on shared hosting. Source failures appear in the detailed workbook. A completed run can still have incomplete coverage. Grants without a confirmed kind code are held for review.
+
+For a 2026 check, upload `Fac_Dec_2026.xlsx` and choose 2026 with a cutoff of December 2, 2026. Compare full IDs against `KI_Faculty_Patents_2026_Formatted.xlsx` (289 IDs). Separate any later publications and inspect reference-only IDs and the source issue log before assessing coverage.
